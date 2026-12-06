@@ -37,6 +37,8 @@ const createPet: Command = {
       isRequired: true,
     }),
     parameter({ flag: 'age', in: 'body', name: 'age', kind: 'integer' }),
+    parameter({ flag: 'weight', in: 'body', name: 'weight', kind: 'number' }),
+    parameter({ flag: 'is-indoor', in: 'body', name: 'isIndoor', kind: 'boolean' }),
     parameter({ flag: 'tags', in: 'body', name: 'tags', kind: 'json' }),
   ],
   body: { isRequired: true, schema: { type: 'object' } },
@@ -71,7 +73,14 @@ describe('buildRequest', () => {
         buildRequest(
           createPet,
           {
-            flags: { 'store-id': 'store/1', name: 'Tom', age: '3', tags: '["indoor"]' },
+            flags: {
+              'store-id': 'store/1',
+              name: 'Tom',
+              age: '3',
+              weight: '4.25',
+              'is-indoor': 'false',
+              tags: '["indoor"]',
+            },
             body: '{"name":"Old name","kind":"cat"}',
           },
           { newIdempotencyKey },
@@ -81,7 +90,14 @@ describe('buildRequest', () => {
       method: 'POST',
       url: '/stores/store%2F1/pets',
       headers: { 'Idempotency-Key': 'key_1', 'content-type': 'application/json' },
-      body: JSON.stringify({ name: 'Tom', kind: 'cat', age: 3, tags: ['indoor'] }),
+      body: JSON.stringify({
+        name: 'Tom',
+        kind: 'cat',
+        age: 3,
+        weight: 4.25,
+        isIndoor: false,
+        tags: ['indoor'],
+      }),
     });
   });
 
@@ -101,10 +117,23 @@ describe('buildRequest', () => {
   it.each([
     [{ flags: { 'store-id': 's', name: 'Tom' } }, 'Missing required --kind'],
     [{ flags: { name: 'Tom', kind: 'cat' } }, 'Missing required --store-id'],
+    [{ flags: {} }, 'Missing required --store-id, --name, --kind'],
     [{ flags: { 'store-id': 's', name: 'Tom', kind: 'fish' } }, '--kind must be one of: cat, dog'],
     [
       { flags: { 'store-id': 's', name: 'Tom', kind: 'cat', age: '3.5' } },
       '--age must be an integer',
+    ],
+    [
+      { flags: { 'store-id': 's', name: 'Tom', kind: 'cat', age: '   ' } },
+      '--age must be an integer',
+    ],
+    [
+      { flags: { 'store-id': 's', name: 'Tom', kind: 'cat', weight: 'Infinity' } },
+      '--weight must be a number',
+    ],
+    [
+      { flags: { 'store-id': 's', name: 'Tom', kind: 'cat', 'is-indoor': 'yes' } },
+      '--is-indoor must be true or false',
     ],
     [
       { flags: { 'store-id': 's', name: 'Tom', kind: 'cat', tags: '[oops' } },
@@ -118,6 +147,58 @@ describe('buildRequest', () => {
     ],
   ])('rejects %j', (invocation, message) => {
     expect(outcome(buildRequest(createPet, invocation, { newIdempotencyKey }))).toBe(message);
+  });
+
+  it('prefers code values over flags, --body, and defaults without re-parsing them', () => {
+    const request = Result.getOrThrow(
+      buildRequest(
+        createPet,
+        {
+          flags: { 'store-id': 'flag-store', name: 'Flag', kind: 'dog', age: 'not-an-int' },
+          body: '{"name":"Body","kind":"dog"}',
+          defaults: { 'store-id': 'default-store', name: 'Default' },
+          values: { 'store-id': 'code-store', name: 'Code', age: 7, 'is-indoor': true },
+        },
+        { newIdempotencyKey },
+      ),
+    );
+    expect(request.url).toBe('/stores/code-store/pets');
+    expect(JSON.parse(request.body ?? '')).toEqual({
+      name: 'Code',
+      kind: 'dog',
+      age: 7,
+      isIndoor: true,
+    });
+  });
+
+  it('passes a non-object --body through alone, sends {} for an empty required body, and omits an empty optional body', () => {
+    const bulk: Command = {
+      name: ['pets', 'bulk'],
+      operationId: 'pets.bulk',
+      method: 'post',
+      path: '/pets/bulk',
+      parameters: [],
+      body: { isRequired: true, schema: {} },
+      isDestructive: false,
+    };
+    expect(outcome(buildRequest(bulk, { flags: {}, body: '["a","b"]' }))).toEqual({
+      method: 'POST',
+      url: '/pets/bulk',
+      headers: { 'content-type': 'application/json' },
+      body: '["a","b"]',
+    });
+    expect(outcome(buildRequest(bulk, { flags: {} }))).toEqual({
+      method: 'POST',
+      url: '/pets/bulk',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    const optionalBody: Command = { ...bulk, body: { isRequired: false, schema: {} } };
+    expect(outcome(buildRequest(optionalBody, { flags: {} }))).toEqual({
+      method: 'POST',
+      url: '/pets/bulk',
+      headers: {},
+    });
   });
 
   it('takes a required field from --body alone', () => {

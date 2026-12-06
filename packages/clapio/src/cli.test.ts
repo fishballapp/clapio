@@ -15,6 +15,8 @@ import * as HttpClientRequest from 'effect/http/HttpClientRequest';
 import * as Layer from 'effect/Layer';
 import * as Option from 'effect/Option';
 import * as Path from 'effect/Path';
+import * as Stdio from 'effect/Stdio';
+import * as Stream from 'effect/Stream';
 import { spec } from './fixtures/pets.gen.ts';
 import * as Clapio from './index.ts';
 
@@ -74,6 +76,7 @@ const runCli = Effect.fnUntraced(function* (
   args: ReadonlyArray<string>,
   respond: (call: Call) => { status: number; body?: string } = () => ({ status: 404 }),
   wraps: ReadonlyArray<Clapio.Wrap<FileSystem.FileSystem>> = [],
+  stdin?: string,
 ) {
   const calls: Call[] = [];
   const stdout: string[] = [];
@@ -117,6 +120,9 @@ const runCli = Effect.fnUntraced(function* (
           Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch)),
         ),
         CliOutput.layer(Clapio.withJsonErrors(CliOutput.defaultFormatter({ colors: false }))),
+        ...(stdin !== undefined
+          ? [Stdio.layerTest({ stdin: Stream.make(new TextEncoder().encode(stdin)) })]
+          : []),
       ),
     ),
     Effect.provideService(Console.Console, {
@@ -159,12 +165,35 @@ layer(NodeServices.layer)(it => {
         const path = yield* Path.Path;
         const file = path.join(yield* fs.makeTempDirectoryScoped(), 'pet.json');
         yield* fs.writeFileString(file, '{"name":"Old","kind":"dog"}');
-        const { calls } = yield* runCli(
+        const { exit, calls } = yield* runCli(
           ['pets', 'create', '--store-id', 'store_2', '--body', `@${file}`, '--name', 'Rex'],
           () => ({ status: 201 }),
         );
+        expect(Exit.isSuccess(exit)).toBe(true);
         expect(calls[0]?.url).toBe(`${API}/stores/store_2/pets`);
         expect(JSON.parse(calls[0]?.body ?? '')).toEqual({ name: 'Rex', kind: 'dog' });
+      }),
+    );
+
+    it.effect('read --body from stdin and fail with UsageError when @file cannot be read', () =>
+      Effect.gen(function* () {
+        const piped = yield* runCli(
+          ['pets', 'create', '--body', '-', '--name', 'Milo'],
+          () => ({ status: 201 }),
+          [],
+          '{"name":"Ignored","kind":"cat"}',
+        );
+        expect(Exit.isSuccess(piped.exit)).toBe(true);
+        expect(JSON.parse(piped.calls[0]?.body ?? '')).toEqual({ name: 'Milo', kind: 'cat' });
+
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const missingFile = path.join(yield* fs.makeTempDirectoryScoped(), 'missing.json');
+        const unreadable = yield* runCli(['pets', 'create', '--body', `@${missingFile}`]);
+        expect(Exit.isFailure(unreadable.exit)).toBe(true);
+        expect(unreadable.calls).toEqual([]);
+        expect(failure(unreadable.stderr).error).toMatchObject({ code: 'UsageError' });
+        expect(failure(unreadable.stderr).error.message).toContain('--body could not be read:');
       }),
     );
 
@@ -174,13 +203,36 @@ layer(NodeServices.layer)(it => {
           ['pets', 'create', '--name', 'Tom', '--kind', 'cat'],
           () => ({ status: 409, body: '{"code":"PetExists","message":"Tom is taken"}' }),
         );
+        const sentIdempotencyKey = calls[0]?.headers.get('idempotency-key');
         expect(Exit.isFailure(exit)).toBe(true);
+        expect(sentIdempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
         expect(failure(stderr)).toEqual({
           error: {
             code: 'PetExists',
             message: 'Tom is taken',
             status: 409,
-            idempotencyKey: calls[0]?.headers.get('idempotency-key'),
+            idempotencyKey: sentIdempotencyKey,
+          },
+        });
+      }),
+    );
+
+    it.effect('report a network error as NetworkError with the sent idempotency key', () =>
+      Effect.gen(function* () {
+        const { exit, stderr, calls } = yield* runCli(
+          ['pets', 'create', '--name', 'Tom', '--kind', 'cat'],
+          () => {
+            throw new TypeError('connection reset');
+          },
+        );
+        const sentIdempotencyKey = calls[0]?.headers.get('idempotency-key');
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(sentIdempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+        expect(failure(stderr)).toEqual({
+          error: {
+            code: 'NetworkError',
+            message: expect.stringContaining(`${API}/stores/store_1/pets`),
+            idempotencyKey: sentIdempotencyKey,
           },
         });
       }),
@@ -199,7 +251,7 @@ layer(NodeServices.layer)(it => {
 
     it.effect('print the request on --dry-run, sending nothing', () =>
       Effect.gen(function* () {
-        const { stdout, calls } = yield* runCli([
+        const { exit, stdout, calls } = yield* runCli([
           'pets',
           'create',
           '--name',
@@ -210,6 +262,7 @@ layer(NodeServices.layer)(it => {
           'key_1',
           '--dry-run',
         ]);
+        expect(Exit.isSuccess(exit)).toBe(true);
         expect(calls).toEqual([]);
         expect(JSON.parse(stdout)).toEqual({
           dryRun: {
@@ -225,16 +278,37 @@ layer(NodeServices.layer)(it => {
     it.effect('refuse a destructive command without --yes', () =>
       Effect.gen(function* () {
         const refused = yield* runCli(['pets', 'delete', '--id', 'pet_1']);
+        expect(Exit.isFailure(refused.exit)).toBe(true);
         expect(refused.calls).toEqual([]);
-        expect(failure(refused.stderr).error.message).toBe(
-          'pets delete is destructive: pass --yes to run it',
-        );
+        expect(failure(refused.stderr)).toEqual({
+          error: {
+            code: 'UsageError',
+            message: 'pets delete is destructive: pass --yes to run it',
+          },
+        });
         const confirmed = yield* runCli(['pets', 'delete', '--id', 'pet_1', '--yes'], () => ({
           status: 204,
         }));
         expect(Exit.isSuccess(confirmed.exit)).toBe(true);
         expect(confirmed.calls[0]?.method).toBe('DELETE');
         expect(confirmed.stdout).toBe('');
+      }),
+    );
+
+    it.effect('allow --dry-run on a destructive command without --yes', () =>
+      Effect.gen(function* () {
+        const { exit, calls, stdout } = yield* runCli([
+          'pets',
+          'delete',
+          '--id',
+          'pet_1',
+          '--dry-run',
+        ]);
+        expect(Exit.isSuccess(exit)).toBe(true);
+        expect(calls).toEqual([]);
+        expect(JSON.parse(stdout)).toEqual({
+          dryRun: { method: 'DELETE', url: '/stores/store_1/pets/pet_1', headers: {} },
+        });
       }),
     );
 
@@ -298,17 +372,20 @@ layer(NodeServices.layer)(it => {
           () => ({ status: 409, body: '{"code":"PetExists","message":"Tom is taken"}' }),
           [createFromFile],
         );
+        expect(Exit.isFailure(conflict.exit)).toBe(true);
         expect(failure(conflict.stderr).error).toMatchObject({ code: 'PetExists', status: 409 });
         const empty = yield* runCli(
           ['pets', 'create', '--name', 'Tom', '--kind', 'cat'],
           () => ({ status: 201 }),
           [createFromFile],
         );
+        const sentIdempotencyKey = empty.calls[0]?.headers.get('idempotency-key');
         expect(Exit.isFailure(empty.exit)).toBe(true);
+        expect(sentIdempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
         expect(failure(empty.stderr).error).toMatchObject({
           code: 'UnexpectedResponse',
           status: 201,
-          idempotencyKey: empty.calls[0]?.headers.get('idempotency-key'),
+          idempotencyKey: sentIdempotencyKey,
         });
       }),
     );
@@ -331,6 +408,7 @@ layer(NodeServices.layer)(it => {
         const refused = yield* runCli(['pets', 'delete', '--id', 'pet_1'], undefined, [
           deleteCounted(runs),
         ]);
+        expect(Exit.isFailure(refused.exit)).toBe(true);
         expect(failure(refused.stderr).error.message).toBe(
           'pets delete is destructive: pass --yes to run it',
         );
@@ -348,9 +426,10 @@ layer(NodeServices.layer)(it => {
     it.effect('refuses a missing flag before its own code runs, counting what it fills', () =>
       Effect.gen(function* () {
         const runs = { count: 0 };
-        const { stderr, calls } = yield* runCli(['pets', 'delete', '--yes'], undefined, [
+        const { exit, stderr, calls } = yield* runCli(['pets', 'delete', '--yes'], undefined, [
           deleteCounted(runs),
         ]);
+        expect(Exit.isFailure(exit)).toBe(true);
         expect(failure(stderr).error.message).toBe('Missing required --id');
         expect({ runs: runs.count, calls }).toEqual({ runs: 0, calls: [] });
         const filled = yield* runCli(
@@ -388,6 +467,35 @@ layer(NodeServices.layer)(it => {
       }),
     );
 
+    it.effect('reuses one idempotency key across repeated send calls in a run', () =>
+      Effect.gen(function* () {
+        const createRetrying = Clapio.wrap(spec, 'pets.create', {
+          flags: {},
+          run: Effect.fn(function* ({ send }) {
+            return yield* send().pipe(Effect.catch(() => send()));
+          }),
+        });
+        let attempt = 0;
+        const { exit, calls, stdout } = yield* runCli([
+          'pets',
+          'create',
+          '--name',
+          'Tom',
+          '--kind',
+          'cat',
+        ], () => {
+          attempt += 1;
+          return attempt === 1 ? { status: 503, body: 'unavailable' } : { status: 201, body: PET };
+        }, [createRetrying]);
+        expect(Exit.isSuccess(exit)).toBe(true);
+        expect(calls).toHaveLength(2);
+        const firstKey = calls[0]?.headers.get('idempotency-key');
+        expect(firstKey).toMatch(/^[0-9a-f-]{36}$/);
+        expect(calls[1]?.headers.get('idempotency-key')).toBe(firstKey);
+        expect(JSON.parse(stdout)).toEqual(JSON.parse(PET));
+      }),
+    );
+
     it.effect('stops calling the flags it fills required', () =>
       Effect.gen(function* () {
         const { stdout } = yield* runCli(['pets', 'create', '--help'], undefined, [createFromFile]);
@@ -420,6 +528,7 @@ layer(NodeServices.layer)(it => {
         const byId = yield* runCli(['schema', 'pets.delete']);
         expect(JSON.parse(byId.stdout).isDestructive).toBe(true);
         const missing = yield* runCli(['schema', 'cats']);
+        expect(Exit.isFailure(missing.exit)).toBe(true);
         expect(failure(missing.stderr).error.code).toBe('UsageError');
       }),
     );
@@ -479,11 +588,11 @@ layer(NodeServices.layer)(it => {
           // @ts-expect-error: --nmae is no flag of pets.get
           yield* send({ nmae: 'Tom' });
           const pet = yield* send({ id: 'pet_1' });
-          const status: 'waiting' | 'adopted' = pet.status;
-          return status;
+          expectTypeOf(pet.status).toEqualTypeOf<'waiting' | 'adopted'>();
+          return pet.status;
         }),
       });
     };
-    expect(typed).toBeTypeOf('function');
+    expectTypeOf(typed).toEqualTypeOf<() => void>();
   });
 });

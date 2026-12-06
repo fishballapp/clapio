@@ -51,13 +51,65 @@ describe('responseFailure', () => {
         status: 400,
         text: '{"code":400,"detail":"x"}',
       }),
-    ).toMatchObject({ code: 'HttpError', message: '{"code":400,"detail":"x"}', detail: 'x' });
+    ).toEqual({
+      code: 'HttpError',
+      message: '{"code":400,"detail":"x"}',
+      detail: 'x',
+      status: 400,
+      idempotencyKey: 'key_1',
+    });
   });
 
-  it('carries a body that is not JSON as its message', () => {
+  it('carries a body that is not JSON or not a JSON object as its message, and defaults empty bodies', () => {
     expect(
       responseFailure({ command: createPet, request, status: 502, text: 'Bad gateway' }),
-    ).toMatchObject({ code: 'HttpError', message: 'Bad gateway', status: 502 });
+    ).toEqual({
+      code: 'HttpError',
+      message: 'Bad gateway',
+      status: 502,
+      idempotencyKey: 'key_1',
+    });
+    expect(responseFailure({ command: createPet, request, status: 400, text: '["bad"]' })).toEqual({
+      code: 'HttpError',
+      message: '["bad"]',
+      status: 400,
+      idempotencyKey: 'key_1',
+    });
+    expect(responseFailure({ command: createPet, request, status: 502, text: '' })).toEqual({
+      code: 'HttpError',
+      message: 'HTTP 502',
+      status: 502,
+      idempotencyKey: 'key_1',
+    });
+  });
+
+  it('preserves the real HTTP status and sent idempotency key over API body fields, and omits key when absent', () => {
+    expect(
+      responseFailure({
+        command: createPet,
+        request,
+        status: 422,
+        text: '{"code":"Bad","message":"nope","status":200,"idempotencyKey":"spoofed"}',
+      }),
+    ).toEqual({
+      code: 'Bad',
+      message: 'nope',
+      status: 422,
+      idempotencyKey: 'key_1',
+    });
+    const { idempotencyHeader: _, ...listPets } = createPet;
+    expect(
+      responseFailure({
+        command: listPets,
+        request: { method: 'GET', url: '/pets', headers: {} },
+        status: 500,
+        text: 'boom',
+      }),
+    ).toEqual({
+      code: 'HttpError',
+      message: 'boom',
+      status: 500,
+    });
   });
 });
 

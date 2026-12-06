@@ -22,10 +22,12 @@ const PET = {
 
 const build = (input: unknown) => Result.getOrThrow(fromOpenApi(input));
 
-/** The message `fromOpenApi` fails with. */
+/** The tagged error `fromOpenApi` fails with. */
 const failureOf = (input: unknown) => {
   const result = fromOpenApi(input);
-  return Result.isFailure(result) ? result.failure.message : undefined;
+  return Result.isFailure(result)
+    ? { _tag: result.failure._tag, message: result.failure.message }
+    : undefined;
 };
 
 describe('fromOpenApi', () => {
@@ -110,66 +112,164 @@ describe('fromOpenApi', () => {
     );
   });
 
-  it('marks a DELETE destructive', () => {
-    const manifest = build(document({ '/pets': { delete: { operationId: 'pets.delete' } } }));
-    expect(manifest.commands[0]?.isDestructive).toBe(true);
+  it('marks only DELETE operations destructive', () => {
+    const manifest = build(
+      document({
+        '/pets': {
+          get: { operationId: 'pets.list' },
+          delete: { operationId: 'pets.delete' },
+        },
+      }),
+    );
+    expect(
+      manifest.commands.map(({ operationId, isDestructive }) => ({ operationId, isDestructive })),
+    ).toEqual([
+      { operationId: 'pets.list', isDestructive: false },
+      { operationId: 'pets.delete', isDestructive: true },
+    ]);
   });
 
-  it('refuses what a CLI cannot express', () => {
-    expect(failureOf(document({ '/pets': { get: {} } }))).toContain('has no operationId');
-    expect(
-      failureOf(
-        document({
-          '/pets': {
-            post: {
-              operationId: 'pets.create',
-              requestBody: {
-                content: { 'application/json': { schema: { properties: { body: {} } } } },
+  it.each([
+    ['missing operationId', document({ '/pets': { get: {} } }), 'GET /pets has no operationId'],
+    [
+      'cookie parameter',
+      document({
+        '/pets': {
+          get: {
+            operationId: 'pets.list',
+            parameters: [{ name: 'session', in: 'cookie', schema: { type: 'string' } }],
+          },
+        },
+      }),
+      'pets.list: cookie parameters are not supported',
+    ],
+    [
+      'non-default parameter style',
+      document({
+        '/pets': {
+          get: {
+            operationId: 'pets.list',
+            parameters: [{ name: 'ids', in: 'query', explode: false, schema: { type: 'array' } }],
+          },
+        },
+      }),
+      "pets.list: ids needs a parameter style clapio doesn't send",
+    ],
+    [
+      'undeclared path parameter',
+      document({ '/pets/{id}': { get: { operationId: 'pets.get' } } }),
+      'pets.get: the path parameter {id} is not declared',
+    ],
+    [
+      'non-JSON request body',
+      document({
+        '/pets': {
+          post: {
+            operationId: 'pets.upload',
+            requestBody: { content: { 'multipart/form-data': { schema: { type: 'object' } } } },
+          },
+        },
+      }),
+      'pets.upload: only JSON request bodies are supported',
+    ],
+    [
+      'reserved flag',
+      document({
+        '/pets': {
+          post: {
+            operationId: 'pets.create',
+            requestBody: {
+              content: { 'application/json': { schema: { properties: { body: {} } } } },
+            },
+          },
+        },
+      }),
+      'pets.create: --body is reserved by clapio',
+    ],
+    [
+      'duplicate flag across parameters',
+      document({
+        '/pets': {
+          post: {
+            operationId: 'pets.create',
+            parameters: [{ name: 'storeId', in: 'query', schema: { type: 'string' } }],
+            requestBody: {
+              content: {
+                'application/json': { schema: { properties: { store_id: { type: 'string' } } } },
               },
             },
           },
-        }),
-      ),
-    ).toContain('--body is reserved');
-    expect(
-      failureOf(
-        document({
-          '/pets': { get: { operationId: 'pets' } },
-          '/pets/all': { get: { operationId: 'pets.all' } },
-        }),
-      ),
-    ).toContain('"pets" is both a command and a command group');
-    expect(
-      failureOf(
-        document(
-          {
-            '/nodes': {
-              get: {
-                operationId: 'nodes.list',
-                responses: {
-                  '200': {
-                    content: {
-                      'application/json': { schema: { $ref: '#/components/schemas/Node' } },
-                    },
+        },
+      }),
+      'pets.create: two parameters map to --store-id',
+    ],
+    [
+      'reserved top-level command name',
+      document({ '/commands': { get: { operationId: 'commands.list' } } }),
+      'commands.list: the command name "commands" is reserved by clapio',
+    ],
+    [
+      'duplicate command name',
+      document({
+        '/pets': { get: { operationId: 'pets.list' } },
+        '/all-pets': { get: { operationId: 'list', tags: ['Pets'] } },
+      }),
+      'Two operations map to the command "pets list"',
+    ],
+    [
+      'command and group clash',
+      document({
+        '/pets': { get: { operationId: 'pets' } },
+        '/pets/all': { get: { operationId: 'pets.all' } },
+      }),
+      '"pets" is both a command and a command group',
+    ],
+    [
+      'non-local $ref',
+      document({
+        '/pets': {
+          get: {
+            operationId: 'pets.list',
+            parameters: [{ $ref: './other.json#/components/parameters/Limit' }],
+          },
+        },
+      }),
+      'Only local $refs are supported: ./other.json#/components/parameters/Limit',
+    ],
+    [
+      'recursive schema $ref',
+      document(
+        {
+          '/nodes': {
+            get: {
+              operationId: 'nodes.list',
+              responses: {
+                '200': {
+                  content: {
+                    'application/json': { schema: { $ref: '#/components/schemas/Node' } },
                   },
                 },
               },
             },
           },
-          {
-            components: {
-              schemas: {
-                Node: {
-                  properties: { children: { items: { $ref: '#/components/schemas/Node' } } },
-                },
+        },
+        {
+          components: {
+            schemas: {
+              Node: {
+                properties: { children: { items: { $ref: '#/components/schemas/Node' } } },
               },
             },
           },
-        ),
+        },
       ),
-    ).toContain('Recursive schemas are not supported');
+      'Recursive schemas are not supported: #/components/schemas/Node',
+    ],
+  ])('refuses %s with UnsupportedOpenApiError', (_, input, message) => {
+    expect(failureOf(input)).toEqual({ _tag: 'UnsupportedOpenApiError', message });
   });
-  it('reads common string shapes as string flags, and a one-$ref allOf as its target', () => {
+
+  it('classifies scalar unions, const oneOfs, single-$ref allOfs, and skips readOnly fields', () => {
     const [command] = build(
       document(
         {
@@ -184,6 +284,11 @@ describe('fromOpenApi', () => {
                         model: {
                           anyOf: [{ type: 'string' }, { type: 'string', enum: ['a', 'b'] }],
                         },
+                        mode: {
+                          oneOf: [{ const: 'fast' }, { const: 'safe' }],
+                        },
+                        nickname: { type: ['string', 'null'] },
+                        mixed: { anyOf: [{ type: 'string' }, { type: 'integer' }] },
                         status: {
                           allOf: [{ $ref: '#/components/schemas/Status' }],
                           description: 'd',
@@ -204,10 +309,45 @@ describe('fromOpenApi', () => {
     expect(command?.parameters.map(({ flag, kind, choices }) => ({ flag, kind, choices }))).toEqual(
       [
         { flag: 'model', kind: 'string', choices: undefined },
+        { flag: 'mode', kind: 'string', choices: ['fast', 'safe'] },
+        { flag: 'nickname', kind: 'string', choices: undefined },
+        { flag: 'mixed', kind: 'json', choices: undefined },
         { flag: 'status', kind: 'string', choices: ['on', 'off'] },
         { flag: 'anything', kind: 'json', choices: undefined },
       ],
     );
+  });
+
+  it('keeps body flags optional when requestBody is optional, accepts +json media types, and defaults schemaless parameters to string', () => {
+    const [command] = build(
+      document({
+        '/pets': {
+          patch: {
+            operationId: 'pets.patch',
+            parameters: [{ name: 'trace', in: 'query' }],
+            requestBody: {
+              required: false,
+              content: {
+                'application/merge-patch+json; charset=utf-8': {
+                  schema: {
+                    type: 'object',
+                    properties: { name: { type: 'string' } },
+                    required: ['name'],
+                  },
+                },
+              },
+            },
+          },
+        },
+      }),
+    ).commands;
+    expect(command?.body?.isRequired).toBe(false);
+    expect(
+      command?.parameters.map(({ flag, kind, isRequired }) => ({ flag, kind, isRequired })),
+    ).toEqual([
+      { flag: 'trace', kind: 'string', isRequired: false },
+      { flag: 'name', kind: 'string', isRequired: false },
+    ]);
   });
 
   it('never requires the idempotency key, and overrides a header whatever its case', () => {
@@ -235,46 +375,98 @@ describe('fromOpenApi', () => {
     expect(command?.output).toEqual({ type: 'object' });
   });
 
-  it('refuses a parameter style it would send wrong, and an undeclared path parameter', () => {
-    expect(
-      failureOf(
-        document({
-          '/pets': {
-            get: {
-              operationId: 'pets.list',
-              parameters: [{ name: 'ids', in: 'query', explode: false, schema: { type: 'array' } }],
-            },
-          },
-        }),
-      ),
-    ).toContain("pets.list: ids needs a parameter style clapio doesn't send");
-    expect(failureOf(document({ '/pets/{id}': { get: { operationId: 'pets.get' } } }))).toContain(
-      'pets.get: the path parameter {id} is not declared',
-    );
-  });
-  it('resolves $ref parameters, and names what is malformed', () => {
+  it('resolves $ref parameters, RFC 6901 escapes, diamond refs, and sibling keywords', () => {
     const [command] = build(
       document(
         {
           '/pets/{id}': {
-            get: { operationId: 'pets.get', parameters: [{ $ref: '#/components/parameters/Id' }] },
+            post: {
+              operationId: 'pets.update',
+              parameters: [{ $ref: '#/components/parameters/Id' }],
+              requestBody: {
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        escaped: { $ref: '#/components/schemas/a~1b~0c~01d' },
+                        primary: { $ref: '#/components/schemas/Tag', description: 'Primary tag' },
+                        secondary: { $ref: '#/components/schemas/Tag' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
           },
         },
         {
           components: {
             parameters: { Id: { name: 'id', in: 'path', schema: { type: 'string' } } },
+            schemas: {
+              'a/b~c~1d': { type: 'integer' },
+              Tag: { type: 'string', description: 'Default tag' },
+            },
           },
         },
       ),
     ).commands;
-    expect(command?.parameters.map(({ flag }) => flag)).toEqual(['id']);
-    expect(failureOf(document({ '/pets': { get: { operationId: 5 } } }))).toContain('document');
+    expect(
+      command?.parameters.map(({ flag, kind, description }) => ({ flag, kind, description })),
+    ).toEqual([
+      { flag: 'id', kind: 'string', description: undefined },
+      { flag: 'escaped', kind: 'integer', description: undefined },
+      { flag: 'primary', kind: 'string', description: 'Primary tag' },
+      { flag: 'secondary', kind: 'string', description: 'Default tag' },
+    ]);
+  });
+
+  it('rejects malformed documents, dangling $refs, prototype keys, and wrong-shape $ref targets with InvalidOpenApiError', () => {
+    const malformed = failureOf(document({ '/pets': { get: { operationId: 5 } } }));
+    expect(malformed?._tag).toBe('InvalidOpenApiError');
+    expect(malformed?.message).toContain('document:');
+
     expect(
       failureOf(
         document({
           '/pets': { get: { operationId: 'pets.list', parameters: [{ $ref: '#/nope' }] } },
         }),
       ),
-    ).toBe('Unresolvable $ref: #/nope');
+    ).toEqual({ _tag: 'InvalidOpenApiError', message: 'Unresolvable $ref: #/nope' });
+
+    expect(
+      failureOf(
+        document(
+          {
+            '/pets': {
+              get: {
+                operationId: 'pets.list',
+                parameters: [{ $ref: '#/components/parameters/constructor' }],
+              },
+            },
+          },
+          { components: { parameters: {} } },
+        ),
+      ),
+    ).toEqual({
+      _tag: 'InvalidOpenApiError',
+      message: 'Unresolvable $ref: #/components/parameters/constructor',
+    });
+
+    const wrongShape = failureOf(
+      document(
+        {
+          '/pets': {
+            get: {
+              operationId: 'pets.list',
+              parameters: [{ $ref: '#/components/parameters/Bad' }],
+            },
+          },
+        },
+        { components: { parameters: { Bad: { name: 'id' } } } },
+      ),
+    );
+    expect(wrongShape?._tag).toBe('InvalidOpenApiError');
+    expect(wrongShape?.message).toContain('#/components/parameters/Bad:');
   });
 });
