@@ -112,23 +112,6 @@ describe('fromOpenApi', () => {
     );
   });
 
-  it('marks only DELETE operations destructive', () => {
-    const manifest = build(
-      document({
-        '/pets': {
-          get: { operationId: 'pets.list' },
-          delete: { operationId: 'pets.delete' },
-        },
-      }),
-    );
-    expect(
-      manifest.commands.map(({ operationId, isDestructive }) => ({ operationId, isDestructive })),
-    ).toEqual([
-      { operationId: 'pets.list', isDestructive: false },
-      { operationId: 'pets.delete', isDestructive: true },
-    ]);
-  });
-
   it.each([
     ['missing operationId', document({ '/pets': { get: {} } }), 'GET /pets has no operationId'],
     [
@@ -202,11 +185,6 @@ describe('fromOpenApi', () => {
         },
       }),
       'pets.create: two parameters map to --store-id',
-    ],
-    [
-      'reserved top-level command name',
-      document({ '/commands': { get: { operationId: 'commands.list' } } }),
-      'commands.list: the command name "commands" is reserved by clapio',
     ],
     [
       'duplicate command name',

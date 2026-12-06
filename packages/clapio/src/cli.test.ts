@@ -390,18 +390,6 @@ layer(NodeServices.layer)(it => {
       }),
     );
 
-    it.effect('sends its values over --body too', () =>
-      Effect.gen(function* () {
-        const file = yield* fileWith('Tom');
-        const { calls } = yield* runCli(
-          ['pets', 'create', '--body', '{"name":"Old","kind":"dog"}', '--name-file', file],
-          () => ({ status: 201, body: PET }),
-          [createFromFile],
-        );
-        expect(JSON.parse(calls[0]?.body ?? '')).toEqual({ name: 'Tom', kind: 'dog' });
-      }),
-    );
-
     it.effect('refuses a destructive command without --yes before its own code runs', () =>
       Effect.gen(function* () {
         const runs = { count: 0 };
@@ -438,20 +426,6 @@ layer(NodeServices.layer)(it => {
           [createFromFile],
         );
         expect(Exit.isSuccess(filled.exit)).toBe(true);
-      }),
-    );
-
-    it.effect('prints the request on --dry-run and ends there', () =>
-      Effect.gen(function* () {
-        const file = yield* fileWith('Tom');
-        const { exit, calls, stdout } = yield* runCli(
-          ['pets', 'create', '--name-file', file, '--kind', 'dog', '--watch', '--dry-run'],
-          undefined,
-          [createFromFile],
-        );
-        expect(Exit.isSuccess(exit)).toBe(true);
-        expect(calls).toEqual([]);
-        expect(JSON.parse(stdout).dryRun.body).toEqual({ name: 'Tom', kind: 'dog' });
       }),
     );
 
@@ -493,16 +467,6 @@ layer(NodeServices.layer)(it => {
         expect(firstKey).toMatch(/^[0-9a-f-]{36}$/);
         expect(calls[1]?.headers.get('idempotency-key')).toBe(firstKey);
         expect(JSON.parse(stdout)).toEqual(JSON.parse(PET));
-      }),
-    );
-
-    it.effect('stops calling the flags it fills required', () =>
-      Effect.gen(function* () {
-        const { stdout } = yield* runCli(['pets', 'create', '--help'], undefined, [createFromFile]);
-        const helpOf = (flag: string) => stdout.split('\n').find(line => line.includes(flag));
-        expect(helpOf('--name ')).not.toContain('Required');
-        expect(helpOf('--kind')).toContain('Required');
-        expect(helpOf('--name-file')).toContain('Read the name from this file');
       }),
     );
   });

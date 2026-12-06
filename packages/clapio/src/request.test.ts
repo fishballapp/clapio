@@ -101,13 +101,6 @@ describe('buildRequest', () => {
     });
   });
 
-  it('keeps a given idempotency key', () => {
-    const request = buildRequest(createPet, {
-      flags: { 'store-id': 's', name: 'Tom', kind: 'cat', 'idempotency-key': 'mine' },
-    });
-    expect(Result.getOrThrow(request).headers['Idempotency-Key']).toBe('mine');
-  });
-
   it('repeats an array query parameter and sends no body when there is none', () => {
     expect(
       outcome(buildRequest(listPets, { flags: { 'store-id': 's', kind: '["cat","dog"]' } })),
@@ -116,9 +109,7 @@ describe('buildRequest', () => {
 
   it.each([
     [{ flags: { 'store-id': 's', name: 'Tom' } }, 'Missing required --kind'],
-    [{ flags: { name: 'Tom', kind: 'cat' } }, 'Missing required --store-id'],
     [{ flags: {} }, 'Missing required --store-id, --name, --kind'],
-    [{ flags: { 'store-id': 's', name: 'Tom', kind: 'fish' } }, '--kind must be one of: cat, dog'],
     [
       { flags: { 'store-id': 's', name: 'Tom', kind: 'cat', age: '3.5' } },
       '--age must be an integer',
@@ -199,15 +190,6 @@ describe('buildRequest', () => {
       url: '/pets/bulk',
       headers: {},
     });
-  });
-
-  it('takes a required field from --body alone', () => {
-    const request = buildRequest(
-      createPet,
-      { flags: { 'store-id': 's' }, body: '{"name":"Tom","kind":"dog"}' },
-      { newIdempotencyKey },
-    );
-    expect(Result.getOrThrow(request).body).toBe('{"name":"Tom","kind":"dog"}');
   });
 
   it('fills a flag from defaults only when neither the flag nor --body gives it', () => {

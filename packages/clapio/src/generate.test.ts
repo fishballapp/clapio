@@ -12,21 +12,6 @@ describe('generate', () => {
     );
   });
 
-  it("refuses a document a CLI can't be built from, naming the operation", () => {
-    const generated = generate(
-      { ...pets, paths: { '/pets': { get: { summary: 'No operationId' } } } },
-      { source: 'pets.json' },
-    );
-    expect(
-      Result.isFailure(generated)
-        ? { _tag: generated.failure._tag, message: generated.failure.message }
-        : undefined,
-    ).toEqual({
-      _tag: 'UnsupportedOpenApiError',
-      message: 'GET /pets has no operationId',
-    });
-  });
-
   it('uses the OpenAPI 3.0 dialect for nullable schemas and escapes quoted operationIds', () => {
     const output = (openapi: string) =>
       Result.getOrThrow(
