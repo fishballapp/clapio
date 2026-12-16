@@ -4,6 +4,7 @@
  * Effect Schemas, so `wrap` is typed against the spec.
  */
 import * as Arr from 'effect/Array';
+import * as Codegen from 'effect/Codegen';
 import * as JsonSchema from 'effect/JsonSchema';
 import * as Result from 'effect/Result';
 import * as SchemaRepresentation from 'effect/SchemaRepresentation';
@@ -42,30 +43,53 @@ const toCode = (
     },
     { patterns: 'apply' },
   );
-  const {
-    codes: [input, output],
-    references,
-    artifacts,
-  } = SchemaRepresentation.toCodeDocument(
-    SchemaRepresentation.toRepresentations(Arr.map(roots, ({ ast }) => ast)),
+  const { representations, references } = SchemaRepresentation.toRepresentations(
+    Arr.map(roots, ({ ast }) => ast),
   );
-  if (input === undefined) throw new Error(`${command.operationId}: its input generated no code`);
+  const [inputRepresentation, outputRepresentation] = representations;
+  if (inputRepresentation === undefined) {
+    throw new Error(`${command.operationId}: its input generated no code`);
+  }
+  const module = new Codegen.Module();
+  module.provideImport({
+    module: 'effect/Schema',
+    kind: 'Namespace',
+    imported: '*',
+    local: 'Schema',
+    typeOnly: false,
+    attributes: '',
+  });
+  const bindings = module.addSchemas(
+    {
+      Input: inputRepresentation,
+      ...(outputRepresentation !== undefined && { Output: outputRepresentation }),
+    },
+    { references },
+  );
+  const { declarations, imports } = module.finalize();
   // Schemas reach here inlined and never recursive, so their code stands alone; anything that
   // needs a declaration beside it would be emitted as a dangling name.
-  if (
-    references.nonRecursives.length > 0 ||
-    Object.keys(references.recursives).length > 0 ||
-    artifacts.some(({ _tag }) => _tag !== 'Import')
-  ) {
+  if (declarations.length !== bindings.size) {
     throw new Error(`${command.operationId}: its schemas need declarations clapio doesn't emit`);
   }
+  const runtimeOf = (key: 'Input' | 'Output'): string | undefined => {
+    const binding = bindings.get(key);
+    if (binding === undefined) return undefined;
+    const declaration = declarations.find(entry => entry.binding === binding);
+    const prefix = `export const ${binding.name} = `;
+    const runtime = declaration?.fragments.find(fragment => fragment.startsWith(prefix));
+    if (runtime === undefined) {
+      throw new Error(`${command.operationId}: ${key} schema emitted no runtime declaration`);
+    }
+    return runtime.slice(prefix.length);
+  };
+  const input = runtimeOf('Input');
+  if (input === undefined) throw new Error(`${command.operationId}: its input generated no code`);
   return {
-    input: input.runtime,
+    input,
     // No JSON response: `send` gives back whatever came, usually nothing.
-    output: output?.runtime ?? 'Schema.Unknown',
-    imports: artifacts.flatMap(artifact =>
-      artifact._tag === 'Import' ? [artifact.importDeclaration] : [],
-    ),
+    output: runtimeOf('Output') ?? 'Schema.Unknown',
+    imports,
   };
 };
 

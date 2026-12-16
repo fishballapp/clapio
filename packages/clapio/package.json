@@ -46,7 +46,7 @@
     "check:effect": "effect-tsgo diagnostics --project tsconfig.json --format text"
   },
   "peerDependencies": {
-    "effect": "^4.0.0"
+    "effect": "^4.2.1"
   },
   "devDependencies": {
     "@effect/platform-node": "catalog:",
